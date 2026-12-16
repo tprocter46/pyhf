@@ -1,5 +1,8 @@
 """Common Backend Shim to prepare minimization for optimizer."""
 
+import numpy as np
+
+from pyhf.exceptions import Unsupported
 from pyhf.tensor.common import _TensorViewer
 from pyhf.tensor.manager import get_backend
 
@@ -27,6 +30,46 @@ def _make_stitch_pars(tv=None, fixed_values=None):
         return tv.stitch([tb.astensor(stitch_with, dtype="float"), pars])
 
     return stitch_pars
+
+
+def _scale(objective_and_grad, init, bounds, stitch_pars, curvature):
+    """
+    Change the variables of a minimization to z = (x - init) / scale. See :func:`shim`.
+
+    Args:
+        objective_and_grad (:obj:`func`): function that returns the objective and its gradient
+        init (:obj:`list`): initial parameter values
+        bounds (:obj:`list`): parameter bounds
+        stitch_pars (:obj:`func`): callable that stitches fixed parameters into the unfixed parameters
+        curvature (:obj:`numpy.ndarray`): diagonal of the Hessian of the objective at ``init``
+
+    Returns:
+        tuple: The arguments, except for the curvature, for the scaled variables.
+    """
+    init = np.asarray(init, dtype=float)
+    lower, upper = np.asarray(bounds, dtype=float).T
+    # leave parameters alone that the objective does not (locally) depend on
+    has_scale = np.isfinite(curvature) & (np.abs(curvature) > 1e-8)
+    scale = 1.0 / np.sqrt(np.where(has_scale, np.abs(curvature), 1.0))
+
+    def unscale(scaled_pars):
+        return np.clip(init + scale * np.asarray(scaled_pars), lower, upper)
+
+    def scaled_objective_and_grad(scaled_pars):
+        value, grad = objective_and_grad(unscale(scaled_pars))
+        return value, np.asarray(grad) * scale
+
+    def unscale_and_stitch_pars(scaled_pars, **kwargs):
+        tensorlib, _ = get_backend()
+        return stitch_pars(tensorlib.astensor(unscale(scaled_pars)), **kwargs)
+
+    scaled_bounds = list(zip((lower - init) / scale, (upper - init) / scale))
+    return (
+        scaled_objective_and_grad,
+        [0.0] * len(init),
+        scaled_bounds,
+        unscale_and_stitch_pars,
+    )
 
 
 def _get_tensor_shim():
@@ -59,6 +102,7 @@ def shim(
     fixed_vals=None,
     do_grad=False,
     do_stitch=False,
+    do_scale=False,
 ):
     """
     Prepare Minimization for Optimizer.
@@ -94,11 +138,21 @@ def shim(
 
         ``do_stitch`` will modify the ``init_pars``, ``par_bounds``, and ``fixed_vals`` by stripping away the entries associated with fixed parameters. The parameters can be stitched back in via ``stitch_pars``.
 
+    .. note::
+
+        ``do_scale`` expresses the parameters as the distance from their initial value in units of their typical variation, :math:`1/\\sqrt{|H_{ii}|}` for the Hessian :math:`H` of the objective at the initial values. ``stitch_pars`` converts them back. It implies ``do_stitch``.
+
     Returns:
         minimizer_kwargs (:obj:`dict`): arguments to pass to a minimizer following the :func:`scipy.optimize.minimize` API (see notes)
         stitch_pars (:obj:`func`): callable that stitches fixed parameters into the unfixed parameters
     """
     tensorlib, _ = get_backend()
+
+    if do_scale:
+        if not do_grad:
+            msg = "Scaling the parameters in the minimization requires a backend with automatic differentiation, e.g. jax."
+            raise Unsupported(msg)
+        do_stitch = True
 
     fixed_vals = fixed_vals or []
     fixed_idx = [x[0] for x in fixed_vals]
@@ -124,19 +178,38 @@ def shim(
         minimizer_fixed_vals = fixed_vals
         stitch_pars = _make_stitch_pars()
 
+    jit_pieces = {
+        "fixed_idx": fixed_idx,
+        "variable_idx": variable_idx,
+        "fixed_values": fixed_values,
+        "do_stitch": do_stitch,
+    }
     objective_and_grad = _get_tensor_shim()(
         objective,
         tensorlib.astensor(data),
         pdf,
         stitch_pars,
         do_grad=do_grad,
-        jit_pieces={
-            "fixed_idx": fixed_idx,
-            "variable_idx": variable_idx,
-            "fixed_values": fixed_values,
-            "do_stitch": do_stitch,
-        },
+        jit_pieces=jit_pieces,
     )
+
+    if do_scale and variable_idx:
+        from pyhf.optimize.opt_jax import hessian_diagonal
+
+        curvature = hessian_diagonal(
+            objective,
+            tensorlib.astensor(data),
+            pdf,
+            tensorlib.astensor(variable_init),
+            jit_pieces,
+        )
+        objective_and_grad, variable_init, variable_bounds, stitch_pars = _scale(
+            objective_and_grad,
+            variable_init,
+            variable_bounds,
+            stitch_pars,
+            np.asarray(curvature),
+        )
 
     minimizer_kwargs = {
         "func": objective_and_grad,

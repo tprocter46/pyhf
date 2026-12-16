@@ -79,6 +79,7 @@ Optimizers
    mixins.OptimizerMixin
    opt_scipy.scipy_optimizer
    opt_minuit.minuit_optimizer
+   opt_scipy_least_squares.scipy_least_squares_optimizer
 
 Modifiers
 ---------

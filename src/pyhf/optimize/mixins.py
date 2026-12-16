@@ -5,6 +5,7 @@ import logging
 import numpy as np
 
 from pyhf import exceptions
+from pyhf.optimize._residuals import Residuals, supports_residuals
 from pyhf.optimize.common import shim
 from pyhf.tensor.manager import get_backend
 
@@ -14,7 +15,7 @@ log = logging.getLogger(__name__)
 class OptimizerMixin:
     """Mixin Class to build optimizers."""
 
-    __slots__ = ["maxiter", "verbose"]
+    __slots__ = ["check_convergence", "convergence_tolerance", "maxiter", "verbose"]
 
     def __init__(self, **kwargs):
         """
@@ -23,7 +24,15 @@ class OptimizerMixin:
         Args:
             maxiter (:obj:`int`): maximum number of iterations. Default is 100000.
             verbose (:obj:`int`): verbose output level during minimization. Default is off (0).
+            check_convergence (:obj:`bool`): estimate the distance to the minimum after the fit, and raise
+                :class:`~pyhf.exceptions.FailedMinimization` if it is too large. Only possible for
+                :func:`~pyhf.infer.mle.twice_nll`. Default is ``True``.
+            convergence_tolerance (:obj:`float`): largest estimated distance of
+                :func:`~pyhf.infer.mle.twice_nll` to its minimum that ``check_convergence`` accepts.
+                Default is ``0.1``.
         """
+        self.check_convergence = kwargs.pop("check_convergence", True)
+        self.convergence_tolerance = kwargs.pop("convergence_tolerance", 0.1)
         self.maxiter = kwargs.pop("maxiter", 100000)
         self.verbose = kwargs.pop("verbose", 0)
 
@@ -61,12 +70,76 @@ class OptimizerMixin:
             options=options,
         )
 
+        self._assert_success(result)
+        return result
+
+    def _assert_success(self, result):
         try:
             assert result.success
         except AssertionError as exc:
             log.exception(result)
             raise exceptions.FailedMinimization(result) from exc
-        return result
+
+    def _fit(
+        self,
+        objective,
+        data,
+        pdf,
+        init_pars,
+        par_bounds,
+        fixed_vals,
+        options,
+        do_grad=None,
+        do_stitch=False,
+        do_scale=None,
+    ):
+        """
+        Run the minimization.
+
+        Returns:
+            tuple: The fit result, and the callable that converts its parameters to those of the model.
+        """
+        # Configure do_grad based on backend "automagically" if not set by user
+        tensorlib, _ = get_backend()
+        do_grad = tensorlib.default_do_grad if do_grad is None else do_grad
+        supports_scale = hasattr(self, "do_scale")
+        if do_scale is None:
+            do_scale = getattr(self, "do_scale", False)
+        if do_scale is None:
+            # needs gradients, and only matters for minimizers that start from a unit Hessian
+            do_scale = do_grad and options.get("method", "SLSQP") == "SLSQP"
+        if do_scale and not supports_scale:
+            msg = f"The {self.name} optimizer does not support do_scale."
+            raise exceptions.Unsupported(msg)
+
+        minimizer_kwargs, stitch_pars = shim(
+            objective,
+            data,
+            pdf,
+            init_pars,
+            par_bounds,
+            fixed_vals,
+            do_grad=do_grad,
+            do_stitch=do_stitch,
+            do_scale=do_scale,
+        )
+
+        # handle non-pyhf ModelConfigs
+        try:
+            par_names = pdf.config.par_names
+        except AttributeError:
+            par_names = None
+
+        # need to remove parameters that are fixed in the fit
+        if par_names and do_stitch and fixed_vals:
+            for index, _ in fixed_vals:
+                par_names[index] = None
+            par_names = [name for name in par_names if name]
+
+        result = self._internal_minimize(
+            **minimizer_kwargs, options=options, par_names=par_names
+        )
+        return result, stitch_pars
 
     def _internal_postprocess(self, fitresult, stitch_pars, return_uncertainties=False):
         """
@@ -121,6 +194,32 @@ class OptimizerMixin:
 
         return fitresult
 
+    def _check_convergence(self, result, data, pdf, par_bounds, fixed_vals):
+        """Raise an error if the fit stopped far from the minimum, even if the minimizer reported success."""
+        tensorlib, _ = get_backend()
+        pars = np.asarray(tensorlib.tolist(result.x), dtype=float)
+        if pars.ndim == 2:
+            # the second column are the uncertainties
+            pars = pars[:, 0]
+        distance = Residuals(
+            data, pdf, pars, par_bounds, fixed_vals
+        ).distance_to_minimum()
+        if distance > self.convergence_tolerance:
+            result.success = False
+            suggestion = (
+                "Try different initial parameters or a different optimizer. "
+                if self.name == "scipy_least_squares"
+                else "Try the scipy_least_squares optimizer, e.g. pyhf.set_backend(pyhf.tensorlib, 'scipy_least_squares'). "
+            )
+            msg = (
+                f"The {self.name} optimizer reported success, but the fit did not converge: "
+                f"twice_nll is an estimated {distance:.3g} above its minimum. "
+                f"{suggestion}"
+                "Use check_convergence=False to disable this check."
+            )
+            log.error(msg)
+            raise exceptions.FailedMinimization(result, msg)
+
     def minimize(
         self,
         objective,
@@ -135,6 +234,8 @@ class OptimizerMixin:
         return_correlations=False,
         do_grad=None,
         do_stitch=False,
+        do_scale=None,
+        check_convergence=None,
         **kwargs,
     ):
         """
@@ -156,6 +257,12 @@ class OptimizerMixin:
             return_correlations (:obj:`bool`): Return correlations of the fitted parameters. Default is off (``False``).
             do_grad (:obj:`bool`): enable autodifferentiation mode. Default depends on backend (:attr:`pyhf.tensorlib.default_do_grad`).
             do_stitch (:obj:`bool`): enable splicing/stitching fixed parameter.
+            do_scale (:obj:`bool`): minimize in terms of parameters that are scaled by the curvature of the objective at
+                the initial values. Only supported by :class:`~pyhf.optimize.scipy_optimizer` and for backends with
+                automatic differentiation. Default is the ``do_scale`` of the optimizer.
+            check_convergence (:obj:`bool`): estimate the distance to the minimum after the fit, and raise
+                :class:`~pyhf.exceptions.FailedMinimization` if it is too large. Only possible for
+                :func:`~pyhf.infer.mle.twice_nll`. Default is the ``check_convergence`` of the optimizer.
             kwargs: other options to pass through to underlying minimizer
 
         Returns:
@@ -165,39 +272,25 @@ class OptimizerMixin:
                 - minimum (:obj:`float`): if ``return_fitted_val`` flagged, return minimized objective value
                 - result (:class:`scipy.optimize.OptimizeResult`): if ``return_result_obj`` flagged
         """
-        # Configure do_grad based on backend "automagically" if not set by user
-        tensorlib, _ = get_backend()
-        do_grad = tensorlib.default_do_grad if do_grad is None else do_grad
-
-        minimizer_kwargs, stitch_pars = shim(
+        result, stitch_pars = self._fit(
             objective,
             data,
             pdf,
             init_pars,
             par_bounds,
             fixed_vals,
+            kwargs,
             do_grad=do_grad,
             do_stitch=do_stitch,
-        )
-
-        # handle non-pyhf ModelConfigs
-        try:
-            par_names = pdf.config.par_names
-        except AttributeError:
-            par_names = None
-
-        # need to remove parameters that are fixed in the fit
-        if par_names and do_stitch and fixed_vals:
-            for index, _ in fixed_vals:
-                par_names[index] = None
-            par_names = [name for name in par_names if name]
-
-        result = self._internal_minimize(
-            **minimizer_kwargs, options=kwargs, par_names=par_names
+            do_scale=do_scale,
         )
         result = self._internal_postprocess(
             result, stitch_pars, return_uncertainties=return_uncertainties
         )
+        if check_convergence is None:
+            check_convergence = self.check_convergence
+        if check_convergence and supports_residuals(objective, pdf):
+            self._check_convergence(result, data, pdf, par_bounds, fixed_vals)
 
         _returns = [result.x]
         if return_correlations:

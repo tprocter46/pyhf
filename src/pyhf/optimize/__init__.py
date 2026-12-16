@@ -15,6 +15,17 @@ class _OptimizerRetriever:
             # for autocomplete and dir() calls
             self.scipy_optimizer = scipy_optimizer
             return scipy_optimizer
+        if name == "scipy_least_squares_optimizer":
+            from pyhf.optimize.opt_scipy_least_squares import (
+                scipy_least_squares_optimizer,
+            )
+
+            assert scipy_least_squares_optimizer
+            # hide away one level of the module name
+            scipy_least_squares_optimizer.__module__ = __name__
+            # for autocomplete and dir() calls
+            self.scipy_least_squares_optimizer = scipy_least_squares_optimizer
+            return scipy_least_squares_optimizer
         if name == "minuit_optimizer":
             try:
                 from pyhf.optimize.opt_minuit import minuit_optimizer

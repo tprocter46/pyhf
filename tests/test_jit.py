@@ -78,7 +78,9 @@ def test_jax_jit(caplog, optimizer, do_grad, do_stitch, return_fitted_val):
 @pytest.mark.parametrize("do_stitch", [False, True], ids=["no_stitch", "do_stitch"])
 @pytest.mark.parametrize("do_grad", [False, True], ids=["no_grad", "do_grad"])
 def test_jax_jit_switch_optimizer(caplog, do_grad, do_stitch, return_fitted_val):
-    pyhf.set_backend("jax", "scipy", precision="64b")
+    # scaling implies stitching, so it would change what is jitted
+    optimizer = pyhf.optimize.scipy_optimizer(do_scale=False)
+    pyhf.set_backend("jax", optimizer, precision="64b")
     pdf = pyhf.simplemodels.uncorrelated_background([50.0], [100.0], [10.0])
     data = pyhf.tensorlib.astensor([125.0] + pdf.config.auxdata)
 
@@ -117,7 +119,7 @@ def test_jax_jit_switch_optimizer(caplog, do_grad, do_stitch, return_fitted_val)
         assert "jitting function" in caplog.text
         caplog.clear()
 
-    pyhf.set_backend(pyhf.tensorlib, "scipy")
+    pyhf.set_backend(pyhf.tensorlib, optimizer)
     with caplog.at_level(logging.DEBUG, "pyhf.optimize.opt_jax"):
         pyhf.infer.mle.fit(
             data,
@@ -134,7 +136,9 @@ def test_jax_jit_switch_optimizer(caplog, do_grad, do_stitch, return_fitted_val)
 )
 @pytest.mark.parametrize("do_grad", [False, True], ids=["no_grad", "do_grad"])
 def test_jax_jit_enable_stitching(caplog, do_grad, return_fitted_val):
-    pyhf.set_backend("jax", "scipy", precision="64b")
+    # scaling implies stitching, so it would change what is jitted
+    optimizer = pyhf.optimize.scipy_optimizer(do_scale=False)
+    pyhf.set_backend("jax", optimizer, precision="64b")
     pdf = pyhf.simplemodels.uncorrelated_background([50.0], [100.0], [10.0])
     data = pyhf.tensorlib.astensor([125.0] + pdf.config.auxdata)
 

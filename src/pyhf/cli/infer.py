@@ -42,7 +42,7 @@ def cli():
 )
 @click.option(
     "--optimizer",
-    type=click.Choice(["scipy", "minuit"]),
+    type=click.Choice(["scipy", "minuit", "scipy_least_squares"]),
     help="The optimizer used for the calculation.",
     default="scipy",
 )
@@ -152,7 +152,7 @@ def fit(
 )
 @click.option(
     "--optimizer",
-    type=click.Choice(["scipy", "minuit"]),
+    type=click.Choice(["scipy", "minuit", "scipy_least_squares"]),
     help="The optimizer used for the calculation.",
     default="scipy",
 )

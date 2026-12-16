@@ -2,6 +2,7 @@ import itertools
 from unittest.mock import PropertyMock, patch
 
 import iminuit
+import jax
 import numpy as np
 import pytest
 from scipy.optimize import OptimizeResult, OptimizeWarning, minimize
@@ -9,6 +10,7 @@ from scipy.optimize import OptimizeResult, OptimizeWarning, minimize
 import pyhf
 from pyhf.optimize.common import _get_tensor_shim, _make_stitch_pars
 from pyhf.optimize.mixins import OptimizerMixin
+from pyhf.optimize.opt_jax import hessian_diagonal
 from pyhf.tensor.common import _TensorViewer
 
 
@@ -61,7 +63,7 @@ def test_minimize(tensorlib, optimizer, do_grad, do_stitch):
             "no_grad-scipy-numpy": [0.49998815367220306, 0.9999696999038924],
             "no_grad-scipy-jax": [0.4999880886490433, 0.9999696971774877],
             # do grad, scipy, 64b
-            "do_grad-scipy-jax": [0.49998837853531414, 0.9999696648069285],
+            "do_grad-scipy-jax": [0.5000036057091303, 1.0000032735345656],
             # no grad, minuit, 64b - quite consistent
             "no_grad-minuit-numpy": [0.5000493563629738, 1.0000043833598724],
             "no_grad-minuit-jax": [0.5000493563528641, 1.0000043833614634],
@@ -108,6 +110,7 @@ def test_minimize_do_grad_autoconfig(mocker, backend, backend_new):
     shim = mocker.patch.object(mixins, "shim", return_value=({}, lambda _: True))
     mocker.patch.object(OptimizerMixin, "_internal_minimize")
     mocker.patch.object(OptimizerMixin, "_internal_postprocess")
+    mocker.patch.object(OptimizerMixin, "_check_convergence")
 
     # start with first backend
     pyhf.set_backend(backend, "scipy")
@@ -460,6 +463,7 @@ def test_minuit_set_options(mocker):
     data = [10] + pdf.config.auxdata
     # no need to postprocess in this test
     mocker.patch.object(OptimizerMixin, "_internal_postprocess")
+    mocker.patch.object(OptimizerMixin, "_check_convergence")
     spy = mocker.spy(pyhf.optimize.minuit_optimizer, "_minimize")
     pyhf.infer.mle.fit(data, pdf, tolerance=0.5, strategy=0)
     assert spy.spy_return.minuit.tol == 0.5
@@ -599,3 +603,141 @@ def test_minuit_all_fixed_params():
     data = [80] + model.config.auxdata
     result = pyhf.infer.mle.fit(data, model, fixed_params=[True, True])
     assert result is not None
+
+
+@pytest.fixture
+def badly_scaled_model():
+    """
+    A model with parameters whose uncertainties differ by orders of magnitude, and
+    that starts far away from the minimum.
+    """
+    model = pyhf.Model(
+        {
+            "channels": [
+                {
+                    "name": "signal_region",
+                    "samples": [
+                        {
+                            "name": "signal",
+                            "data": [5.0, 10.0],
+                            "modifiers": [
+                                {"name": "mu", "type": "normfactor", "data": None}
+                            ],
+                        },
+                        {
+                            "name": "background",
+                            "data": [50.0, 20.0],
+                            "modifiers": [
+                                {"name": "k_bkg", "type": "normfactor", "data": None},
+                                {
+                                    "name": "extrapolation",
+                                    "type": "normsys",
+                                    "data": {"hi": 1.1, "lo": 0.9},
+                                },
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "name": "control_region",
+                    "samples": [
+                        {
+                            "name": "background",
+                            "data": [1e6],
+                            "modifiers": [
+                                {"name": "k_bkg", "type": "normfactor", "data": None}
+                            ],
+                        }
+                    ],
+                },
+            ]
+        },
+        poi_name="mu",
+    )
+    # channels are sorted by name
+    data = [1.3e6, 70.0, 40.0, *model.config.auxdata]
+    return model, data
+
+
+@pytest.mark.only_jax
+@pytest.mark.usefixtures("backend")
+@pytest.mark.parametrize("poi", [None, 0.0, 1.5], ids=["free", "mu=0", "mu=1.5"])
+def test_do_scale_reaches_minimum(badly_scaled_model, poi):
+    model, data = badly_scaled_model
+    pyhf.set_backend(pyhf.tensorlib, pyhf.optimize.scipy_optimizer(do_scale=True))
+
+    if poi is None:
+        result = pyhf.infer.mle.fit(data, model)
+        free = np.ones(model.config.npars, dtype=bool)
+    else:
+        result = pyhf.infer.mle.fixed_poi_fit(poi, data, model)
+        assert result[model.config.poi_index] == poi
+        free = np.arange(model.config.npars) != model.config.poi_index
+
+    def twice_nll(pars):
+        return pyhf.infer.mle.twice_nll(pars, pyhf.tensorlib.astensor(data), model)[0]
+
+    gradient = np.asarray(jax.grad(twice_nll)(result))[free]
+    hessian = np.asarray(jax.hessian(twice_nll)(result))[np.ix_(free, free)]
+    # expected decrease of the objective from another Newton step
+    assert 0.5 * gradient @ np.linalg.solve(hessian, gradient) < 1e-3
+
+
+@pytest.mark.only_jax
+@pytest.mark.usefixtures("backend")
+def test_do_scale_fit_results():
+    """Scaling is an internal detail: results are in terms of the model parameters."""
+    model = pyhf.simplemodels.uncorrelated_background([10.0], [15.0], [5.0])
+    data = [14.0, *model.config.auxdata]
+
+    expected, expected_nll = pyhf.infer.mle.fit(data, model, return_fitted_val=True)
+    pars, nll, result = pyhf.infer.mle.fit(
+        data, model, return_fitted_val=True, return_result_obj=True, do_scale=True
+    )
+
+    assert pytest.approx(np.asarray(expected), abs=1e-3) == np.asarray(pars)
+    assert pytest.approx(float(expected_nll), abs=1e-5) == float(nll)
+    assert np.asarray(result.x).tolist() == np.asarray(pars).tolist()
+    # the POI is at its lower bound of zero
+    assert pars[model.config.poi_index] == 0.0
+
+
+@pytest.mark.only_jax
+@pytest.mark.usefixtures("backend")
+def test_hessian_diagonal(badly_scaled_model):
+    model, data = badly_scaled_model
+    data = pyhf.tensorlib.astensor(data)
+    pars = pyhf.tensorlib.astensor(model.config.suggested_init())
+    poi_index = model.config.poi_index
+    variable_idx = [i for i in range(model.config.npars) if i != poi_index]
+
+    diagonal = hessian_diagonal(
+        pyhf.infer.mle.twice_nll,
+        data,
+        model,
+        pars[np.array(variable_idx)],
+        {
+            "fixed_idx": [poi_index],
+            "fixed_values": [1.0],
+            "variable_idx": variable_idx,
+            "do_stitch": True,
+        },
+    )
+
+    expected = jax.hessian(lambda x: pyhf.infer.mle.twice_nll(x, data, model)[0])(pars)
+    assert (
+        pytest.approx(np.diag(np.asarray(expected))[variable_idx], rel=1e-9)
+        == np.asarray(diagonal).tolist()
+    )
+
+
+def test_do_scale_unsupported():
+    model = pyhf.simplemodels.uncorrelated_background([5.0], [10.0], [3.5])
+    data = [10.0, *model.config.auxdata]
+
+    with pytest.raises(pyhf.exceptions.Unsupported, match="automatic differentiation"):
+        pyhf.infer.mle.fit(data, model, do_scale=True)
+
+    pyhf.set_backend("jax", "minuit")
+    with pytest.raises(pyhf.exceptions.Unsupported, match="minuit"):
+        pyhf.infer.mle.fit(data, model, do_scale=True)

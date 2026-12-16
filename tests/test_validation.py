@@ -1005,7 +1005,7 @@ def test_optimizer_stitching(backend, optimizer):
         pyhf.tensor.jax_backend,
     ],
 )
-@pytest.mark.parametrize(("optimizer", "rtol"), [("scipy", 1e-6), ("minuit", 1e-3)])
+@pytest.mark.parametrize(("optimizer", "rtol"), [("scipy", 1e-4), ("minuit", 1e-3)])
 def test_optimizer_grad(backend, optimizer, rtol):
     pyhf.set_backend(backend(precision="64b"), optimizer)
 

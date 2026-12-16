@@ -140,7 +140,7 @@ def set_backend(
                     OptimizerRetriever, f"{custom_optimizer.lower()!s}_optimizer"
                 )()
             except TypeError as exc:
-                msg = f"The optimizer provided is not supported: {custom_optimizer!s}. Select from one of the supported optimizers: scipy, minuit"
+                msg = f"The optimizer provided is not supported: {custom_optimizer!s}. Select from one of the supported optimizers: scipy, minuit, scipy_least_squares"
                 raise exceptions.InvalidOptimizer(msg) from exc
         else:
             new_optimizer = custom_optimizer

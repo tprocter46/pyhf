@@ -11,7 +11,7 @@ class scipy_optimizer(OptimizerMixin):
     Optimizer that uses :func:`scipy.optimize.minimize`.
     """
 
-    __slots__ = ["name", "solver_options", "tolerance"]
+    __slots__ = ["do_scale", "name", "solver_options", "tolerance"]
 
     def __init__(self, *args, **kwargs):
         """
@@ -26,7 +26,12 @@ class scipy_optimizer(OptimizerMixin):
             solver_options (:obj:`dict`): additional solver options. See
                 :func:`scipy.optimize.show_options` for additional options of
                 optimization solvers.
+            do_scale (:obj:`bool`): minimize in terms of parameters that are scaled by the curvature of the
+                objective at the initial values. This makes the fit more robust for models whose parameters have
+                very different uncertainties. Requires a backend with automatic differentiation. Default is
+                ``None``: scale for ``SLSQP`` if the backend supports it.
         """
+        self.do_scale = kwargs.pop("do_scale", None)
         self.name = "scipy"
         self.tolerance = kwargs.pop("tolerance", None)
         self.solver_options = kwargs.pop("solver_options", {})
