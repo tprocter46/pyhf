@@ -1,4 +1,7 @@
 import logging
+from functools import partial
+
+import numpy as np
 
 from pyhf import events, get_backend, interpolators
 from pyhf.parameters import ParamViewer
@@ -122,6 +125,43 @@ class normsys_combined:
             self.indices = tensorlib.reshape(
                 self.param_viewer.indices_concatenated, (-1, 1)
             )
+
+    @property
+    def mask(self):
+        """Mask of the active elements: (n_modifiers, n_global_samples, 1, n_global_bins)"""
+        return self._normsys_mask
+
+    def active_values(self, modifier_idx, sample_idx, bin_idx):
+        """
+        Returns:
+            callable: Function of the parameters that gives the factors for the given
+            elements only. Shape (n_elements, n_alphas)
+        """
+        histoset = np.asarray(self._normsys_histoset, dtype=float)
+        # the factor is the same for all bins of a channel, and often for several
+        # samples, so only interpolate the distinct ones
+        elements = np.column_stack(
+            [modifier_idx, histoset[modifier_idx, sample_idx, :, bin_idx]]
+        )
+        distinct, element_idx = np.unique(elements, axis=0, return_inverse=True)
+        element_idx = element_idx.reshape(-1)
+        distinct_modifier_idx = distinct[:, 0].astype(int)
+        # treat each of them as a separate systematic that affects a single bin:
+        # shape (n_distinct, 1, 3, 1)
+        interpolator = getattr(interpolators, self.interpcode)(
+            distinct[:, 1:][:, None, :, None]
+        )
+        return partial(
+            self._active_values, interpolator, distinct_modifier_idx, element_idx
+        )
+
+    def _active_values(self, interpolator, modifier_idx, element_idx, pars):
+        tensorlib, _ = get_backend()
+        alphaset = tensorlib.reshape(
+            self.param_viewer.get(pars), (-1, self.batch_size or 1)
+        )
+        factors = interpolator(tensorlib.gather(alphaset, modifier_idx))
+        return tensorlib.gather(factors[:, 0, :, 0], element_idx)
 
     def apply(self, pars):
         """

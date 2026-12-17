@@ -1,4 +1,5 @@
 import logging
+from functools import partial
 
 import pyhf
 from pyhf import events
@@ -202,6 +203,25 @@ class staterror_combined:
         self.access_field = tensorlib.astensor(self._access_field, dtype="int")
         self.sample_ones = tensorlib.ones(tensorlib.shape(self.staterror_mask)[1])
         self.staterror_default = tensorlib.ones(tensorlib.shape(self.staterror_mask))
+
+    @property
+    def mask(self):
+        """Mask of the active elements: (n_modifiers, n_global_samples, 1, n_global_bins)"""
+        return self._staterror_mask
+
+    def active_values(self, modifier_idx, _sample_idx, bin_idx):
+        """
+        Returns:
+            callable: Function of the parameters that gives the factors for the given
+            elements only. Shape (n_elements, n_alphas)
+        """
+        # shape (n_elements, n_alphas)
+        access_field = self._access_field[modifier_idx, :, bin_idx].astype(int)
+        return partial(self._active_values, access_field)
+
+    def _active_values(self, access_field, pars):
+        tensorlib, _ = get_backend()
+        return tensorlib.gather(tensorlib.reshape(pars, (-1,)), access_field)
 
     def apply(self, pars):
         if not self.param_viewer.index_selection:

@@ -12,6 +12,7 @@ from pyhf import probability as prob
 from pyhf.constraints import gaussian_constraint_combined, poisson_constraint_combined
 from pyhf.mixins import _ChannelSummaryMixin
 from pyhf.modifiers import histfactory_set
+from pyhf.modifiers._sparse import make_sparse_modifiers
 from pyhf.parameters import ParamViewer, reduce_paramsets_requirements
 from pyhf.tensor.common import _TensorViewer, _tensorviewer_from_sizes
 from pyhf.tensor.manager import get_backend
@@ -574,6 +575,7 @@ class _MainModel:
         batch_size=None,
         clip_sample_data: float | None = None,
         clip_bin_data: float | None = None,
+        sparse: bool = False,
     ):
         default_backend = pyhf.default_backend
 
@@ -606,6 +608,10 @@ class _MainModel:
                 self._delta_mods.append(modifier_applier.name)
             elif modifier_applier.op_code == "multiplication":
                 self._factor_mods.append(modifier_applier.name)
+
+        self._sparse_modifiers = (
+            make_sparse_modifiers(self.modifiers_appliers, config) if sparse else {}
+        )
 
         self._precompute()
         events.subscribe("tensorlib_changed")(self._precompute)
@@ -657,16 +663,19 @@ class _MainModel:
                 - factors (:obj:`list`) is the result of ``apply(pars)`` of combined modifiers
                   with ``"multiplication"`` ``op_code``
         """
+        return self._apply_modifiers(self.modifiers_appliers, pars)
+
+    def _apply_modifiers(self, modifiers, pars):
         deltas = list(
             filter(
                 lambda x: x is not None,
-                [self.modifiers_appliers[k].apply(pars) for k in self._delta_mods],
+                [modifiers[k].apply(pars) for k in self._delta_mods],
             )
         )
         factors = list(
             filter(
                 lambda x: x is not None,
-                [self.modifiers_appliers[k].apply(pars) for k in self._factor_mods],
+                [modifiers[k].apply(pars) for k in self._factor_mods],
             )
         )
 
@@ -681,7 +690,11 @@ class _MainModel:
         """
         tensorlib, _ = get_backend()
         pars = tensorlib.astensor(pars)
-        deltas, factors = self.modifications(pars)
+        # The modifications get reduced over the modifiers below, so use the modifiers
+        # that already do this where available
+        deltas, factors = self._apply_modifiers(
+            {**self.modifiers_appliers, **self._sparse_modifiers}, pars
+        )
 
         allsum = tensorlib.concatenate(deltas + [self.nominal_rates])
 
@@ -750,6 +763,11 @@ class _MainModel:
 class Model:
     """The main pyhf model class."""
 
+    # Number of elements of the dense modifier tensors, summed over the modifier types,
+    # from which a model is evaluated sparsely by default. For smaller models the
+    # overhead of the indexing can outweigh the saved work.
+    _SPARSE_THRESHOLD = 100_000
+
     def __init__(
         self,
         spec,
@@ -758,6 +776,7 @@ class Model:
         validate: bool = True,
         clip_sample_data: float | None = None,
         clip_bin_data: float | None = None,
+        sparse: bool | None = None,
         **config_kwargs,
     ):
         """
@@ -770,6 +789,9 @@ class Model:
             validate (:obj:`bool`): Whether to validate against a JSON schema
             clip_sample_data (:obj:`None` or :obj:`float`): Clip the minimum value of expected data by-sample. Default is no clipping.
             clip_bin_data (:obj:`None` or :obj:`float`): Clip the minimum value of expected data by-bin. Default is no clipping.
+            sparse (:obj:`None` or :obj:`bool`): Whether to compute only the active elements of the modifiers when evaluating the model.
+             This is faster for models with many samples and systematic uncertainties, but can be slower for small models.
+             The results are the same up to floating point precision. Default is to decide from the size of the model.
             config_kwargs: Possible keyword arguments for the model configuration
 
         Returns:
@@ -801,6 +823,14 @@ class Model:
         if poi_name is not None:
             self.config.set_poi(poi_name)
 
+        if sparse is None:
+            n_elements = (
+                len(self.config.modifiers)
+                * len(self.config.samples)
+                * self.config.nmaindata
+            )
+            sparse = n_elements >= self._SPARSE_THRESHOLD
+
         self.main_model = _MainModel(
             self.config,
             modifiers=modifiers,
@@ -808,6 +838,7 @@ class Model:
             batch_size=self.batch_size,
             clip_sample_data=clip_sample_data,
             clip_bin_data=clip_bin_data,
+            sparse=sparse,
         )
 
         # the below call needs auxdata order for example

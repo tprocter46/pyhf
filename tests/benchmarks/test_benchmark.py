@@ -89,3 +89,58 @@ def test_hypotest(benchmark, n_bins):
     )
     data = source["bindata"]["data"] + pdf.config.auxdata
     assert benchmark(hypotest, pdf, data)
+
+
+def wide_model(n_channels, n_normsys=40, samples_per_channel=4):
+    """
+    Create a model with many samples and systematic uncertainties, in which most
+    samples are only present in a few channels, as common for searches with many
+    signal and control regions.
+    """
+    return pyhf.Model(
+        {
+            "channels": [
+                {
+                    "name": f"channel_{channel}",
+                    "samples": [
+                        {
+                            "name": f"sample_{(channel // 2) * samples_per_channel + i}",
+                            "data": [100.0],
+                            "modifiers": [
+                                {"name": "mu", "type": "normfactor", "data": None},
+                                {
+                                    "name": f"staterror_{channel}",
+                                    "type": "staterror",
+                                    "data": [5.0],
+                                },
+                                *(
+                                    {
+                                        "name": f"normsys_{j}",
+                                        "type": "normsys",
+                                        "data": {"hi": 1.02, "lo": 0.99},
+                                    }
+                                    for j in range(n_normsys)
+                                ),
+                            ],
+                        }
+                        for i in range(samples_per_channel)
+                    ],
+                }
+                for channel in range(n_channels)
+            ]
+        },
+        poi_name="mu",
+    )
+
+
+@pytest.mark.parametrize("n_channels", [5, 20, 40], ids=lambda n: f"{n}_channels")
+@pytest.mark.usefixtures("backend")
+def test_wide_model_logpdf(benchmark, n_channels):
+    """
+    Benchmark the evaluation of the likelihood of a model with many channels, samples,
+    and systematic uncertainties.
+    """
+    model = wide_model(n_channels)
+    pars = pyhf.tensorlib.astensor(model.config.suggested_init())
+    data = model.expected_data(pars)
+    assert benchmark(model.logpdf, pars, data) is not None

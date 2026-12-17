@@ -1,4 +1,5 @@
 import logging
+from functools import partial
 
 from pyhf import events, get_backend
 from pyhf.parameters import ParamViewer
@@ -90,6 +91,26 @@ class normfactor_combined:
             self.normfactor_mask, dtype="bool"
         )
         self.normfactor_default = tensorlib.ones(self.normfactor_mask.shape)
+
+    @property
+    def mask(self):
+        """Mask of the active elements: (n_modifiers, n_global_samples, 1, n_global_bins)"""
+        return self._normfactor_mask
+
+    def active_values(self, modifier_idx, _sample_idx, _bin_idx):
+        """
+        Returns:
+            callable: Function of the parameters that gives the factors for the given
+            elements only. Shape (n_elements, n_alphas)
+        """
+        return partial(self._active_values, modifier_idx)
+
+    def _active_values(self, modifier_idx, pars):
+        tensorlib, _ = get_backend()
+        factors = self.param_viewer.get(pars)
+        return tensorlib.gather(
+            tensorlib.reshape(factors, (-1, self.batch_size or 1)), modifier_idx
+        )
 
     def apply(self, pars):
         """

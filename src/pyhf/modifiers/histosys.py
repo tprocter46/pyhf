@@ -1,4 +1,7 @@
 import logging
+from functools import partial
+
+import numpy as np
 
 import pyhf
 from pyhf import events, interpolators
@@ -152,6 +155,32 @@ class histosys_combined:
             self.indices = tensorlib.reshape(
                 self.param_viewer.indices_concatenated, (-1, 1)
             )
+
+    @property
+    def mask(self):
+        """Mask of the active elements: (n_modifiers, n_global_samples, 1, n_global_bins)"""
+        return self._histosys_mask
+
+    def active_values(self, modifier_idx, sample_idx, bin_idx):
+        """
+        Returns:
+            callable: Function of the parameters that gives the deltas for the given
+            elements only. Shape (n_elements, n_alphas)
+        """
+        histoset = np.asarray(self._histosys_histoset, dtype=float)
+        # treat each element as a separate systematic that affects a single bin:
+        # shape (n_elements, 1, 3, 1)
+        interpolator = getattr(interpolators, self.interpcode)(
+            histoset[modifier_idx, sample_idx, :, bin_idx][:, None, :, None]
+        )
+        return partial(self._active_values, interpolator, modifier_idx)
+
+    def _active_values(self, interpolator, modifier_idx, pars):
+        tensorlib, _ = get_backend()
+        alphaset = tensorlib.reshape(
+            self.param_viewer.get(pars), (-1, self.batch_size or 1)
+        )
+        return interpolator(tensorlib.gather(alphaset, modifier_idx))[:, 0, :, 0]
 
     def apply(self, pars):
         """
